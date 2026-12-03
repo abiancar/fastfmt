@@ -276,6 +276,11 @@ register(m, "minimum_add", "The min-plus product of each pair of real matrices: 
     // A parenthesised macro group packs inside its outer lines.
     let src = "fn f() -> bool {\n    matches!(\n        kind,\n        \"a\"\n            | \"b\"\n    )\n}\n";
     assert_eq!(compact(src, 160), "fn f() -> bool {\n    matches!(\n        kind, \"a\" | \"b\"\n    )\n}\n");
+    // Non-trailing commas before block arguments or tuple elements must stay.
+    let call_block = "fn f() {\n    text.on_click(ranges, {\n        let st = st.clone();\n        move |ix, cx| open(&st, ix, cx)\n    });\n    let pair = (ranges, {\n        let y = 1;\n        y + 1\n    });\n}\n";
+    let packed = stable(call_block, 160);
+    assert!(packed.contains("text.on_click(ranges, {"), "{packed}");
+    assert!(packed.contains("let pair = (ranges, { let y = 1; y + 1 });"), "{packed}");
 }
 
 #[test]
