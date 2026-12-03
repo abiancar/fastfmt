@@ -428,8 +428,11 @@ impl<'a> Layout<'a> {
                         p.kind(), "arguments" | "parameters" | "use_list" | "match_arm" | "where_clause" | "field_declaration_list" | "field_initializer_list"
                             | "enum_variant_list"
                     ) || p.kind() == "tuple_expression" && p.named_child(1).is_some_and(is_tail_expression)
-                }) && n.next_sibling().or_else(|| parent.filter(|p| matches!(p.kind(), "match_arm" | "where_clause")).and_then(|p| p.next_sibling()))
-                    .is_some_and(|n| matches!(n.kind(), ")" | "]" | "}" | "block" | "declaration_list")) { layout.commas.push(n.start_byte()); }
+                }) && (n.next_sibling().is_some_and(|s| matches!(s.kind(), ")" | "]" | "}"))
+                    || n.next_sibling().is_none() && parent.is_some_and(|p| {
+                        p.kind() == "match_arm" && p.next_sibling().is_some_and(|s| s.kind() == "}")
+                            || p.kind() == "where_clause" && p.next_sibling().is_some_and(|s| matches!(s.kind(), "block" | "declaration_list"))
+                    })) { layout.commas.push(n.start_byte()); }
             }
             true
         });
