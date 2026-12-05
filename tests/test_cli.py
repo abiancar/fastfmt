@@ -132,6 +132,29 @@ def test_comment_settings(tmp_path, ws_setting, pkg_setting, enabled):
     assert fastfmt(tmp_path, '--check').returncode == int(enabled)
 
 
+def test_configured_paths(tmp_path):
+    subprocess.run(['git', 'init', '-q', str(tmp_path)], check=True)
+    unformatted = 'fn f() {\n    work();\n}\n'
+    workspace(tmp_path, ['adopted', 'untouched'], '[workspace.metadata.fastfmt]\npaths = ["adopted"]')
+    root_guard = tmp_path/'rustfmt.toml'
+    root_guard.write_text('edition = "2024"\n')
+    adopted = package(tmp_path/'adopted', unformatted, name='adopted')
+    untouched = package(tmp_path/'untouched', unformatted, name='untouched')
+    formats_clean(tmp_path)
+    assert adopted.read_text() == 'fn f() { work(); }\n'
+    assert untouched.read_text() == unformatted
+    assert root_guard.read_text() == 'edition = "2024"\n'
+    assert (tmp_path/'adopted/rustfmt.toml').read_text() == 'disable_all_formatting = true\n'
+    assert not (tmp_path/'untouched/rustfmt.toml').exists()
+    formats_clean(tmp_path/'untouched')
+    assert untouched.read_text() == 'fn f() { work(); }\n'
+    assert root_guard.read_text() == 'edition = "2024"\n'
+    assert (tmp_path/'untouched/rustfmt.toml').read_text() == 'disable_all_formatting = true\n'
+    workspace(tmp_path, ['adopted', 'untouched'], '[workspace.metadata.fastfmt]\npaths = "adopted"')
+    r = fastfmt(tmp_path)
+    assert r.returncode == 2 and 'paths must be an array of strings' in r.stderr
+
+
 def test_shorten_modules(tmp_path):
     source = '''//! Module docs stay before imports.
 #![allow(dead_code, unused_imports)]

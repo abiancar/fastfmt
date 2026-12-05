@@ -22,11 +22,13 @@ rustfmt must also be on `PATH`. Install it with `rustup component add rustfmt`.
 
 Traversal respects `.gitignore`, `.git/info/exclude`, global Git ignores, and `.ignore` files, including for explicitly supplied paths. Hidden entries and `target/` directories are skipped. Ignored files, including `rustfmt.toml`, are never written.
 
+Set `paths` under `[workspace.metadata.fastfmt]` or `[package.metadata.fastfmt]` in `Cargo.toml` to choose default files or directories when `cargo fastfmt` or `cargo fastfmt shorten` runs from that manifest's directory without path arguments. Explicit command-line paths override `paths`, and `candidates` still scans the current tree unless given paths.
+
 `--width N` sets the hard line cap, defaulting to 160. Signatures, imports, lists and expression continuations pack up to that cap. Each joined body must also fit a budget of `min(120, N)` by itself, not counting the signature or condition before it. A closure body joins only when its enclosing call or chain also fits that budget.
 
 fastfmt runs rustfmt with `use_small_heuristics = "Max"` and `use_field_init_shorthand = true`, which writes `Foo { x: x }` as `Foo { x }`. These settings override the project's `rustfmt.toml`.
 
-On a normal run, fastfmt adds `disable_all_formatting = true` to the `rustfmt.toml` that rustfmt reads for each formatted package: the nearest one from the package directory up to the repository root. If there is none, fastfmt creates one in the package directory. This prevents `cargo fmt` or editor rustfmt runs from undoing the compact formatting. fastfmt overrides the setting for its own pass. No pre-existing config file is needed.
+On a normal run, fastfmt adds `disable_all_formatting = true` to the `rustfmt.toml` that rustfmt reads for each formatted package: the nearest one from the package directory up to the repository root, or the package's own `rustfmt.toml` when `[workspace.metadata.fastfmt].paths` scopes the workspace. If there is none, fastfmt creates one in the package directory. This prevents `cargo fmt` or editor rustfmt runs from undoing the compact formatting. fastfmt overrides the setting for its own pass. No pre-existing config file is needed.
 
 `--check` never writes the config. It reports a missing or disabled guard as a required update.
 

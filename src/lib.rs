@@ -428,11 +428,10 @@ impl<'a> Layout<'a> {
                         p.kind(), "arguments" | "parameters" | "use_list" | "match_arm" | "where_clause" | "field_declaration_list" | "field_initializer_list"
                             | "enum_variant_list"
                     ) || p.kind() == "tuple_expression" && p.named_child(1).is_some_and(is_tail_expression)
-                }) && (n.next_sibling().is_some_and(|s| matches!(s.kind(), ")" | "]" | "}"))
-                    || n.next_sibling().is_none() && parent.is_some_and(|p| {
-                        p.kind() == "match_arm" && p.next_sibling().is_some_and(|s| s.kind() == "}")
-                            || p.kind() == "where_clause" && p.next_sibling().is_some_and(|s| matches!(s.kind(), "block" | "declaration_list"))
-                    })) { layout.commas.push(n.start_byte()); }
+                }) && (n.next_sibling().is_some_and(|s| matches!(s.kind(), ")" | "]" | "}")) || n.next_sibling().is_none() && parent.is_some_and(|p| {
+                    p.kind() == "match_arm" && p.next_sibling().is_some_and(|s| s.kind() == "}")
+                        || p.kind() == "where_clause" && p.next_sibling().is_some_and(|s| matches!(s.kind(), "block" | "declaration_list"))
+                })) { layout.commas.push(n.start_byte()); }
             }
             true
         });
@@ -754,14 +753,20 @@ fn toml_lookup(path: &Path, file: &str, key: &str) -> Option<String> {
 }
 
 #[derive(Clone)]
-struct Config { edition: String, join_comments: bool }
+struct Config { edition: String, join_comments: bool, paths: Option<Vec<PathBuf>>, scoped_workspace: bool }
 
-impl Default for Config { fn default() -> Self { Self { edition: "2021".into(), join_comments: false } } }
+impl Default for Config { fn default() -> Self { Self { edition: "2021".into(), join_comments: false, paths: None, scoped_workspace: false } } }
 
 fn join_comments_setting(metadata: &Value) -> Result<Option<bool>, String> {
     match metadata.get("fastfmt").and_then(|settings| settings.get("join_comments")) {
         None => Ok(None), Some(value) => value.as_bool().map(Some).ok_or("fastfmt.join_comments must be a boolean".into())
     }
+}
+
+fn paths_setting(metadata: &Value) -> Result<Option<Vec<PathBuf>>, String> {
+    let Some(value) = metadata.get("fastfmt").and_then(|settings| settings.get("paths")) else { return Ok(None) };
+    value.as_array().and_then(|items| items.iter().map(|v| v.as_str().map(PathBuf::from)).collect()).map(Some)
+        .ok_or_else(|| "fastfmt.paths must be an array of strings".into())
 }
 
 /// The nearest directory at or above `path` that holds a `Cargo.toml`.
@@ -778,16 +783,22 @@ fn config_for(path: &Path, configs: &mut HashMap<PathBuf, Config>) -> Result<Con
     if !out.status.success() { return Err(String::from_utf8_lossy(&out.stderr).into_owned()); }
     let metadata: Value = serde_json::from_slice(&out.stdout).map_err(|e| format!("invalid cargo metadata: {e}"))?;
     let workspace_join_comments = join_comments_setting(&metadata["metadata"])?.unwrap_or(false);
+    let workspace_paths = paths_setting(&metadata["metadata"])?;
+    let scoped_workspace = workspace_paths.is_some();
+    let workspace_root = metadata["workspace_root"].as_str().and_then(|p| Path::new(p).canonicalize().ok());
     let packages = metadata["packages"].as_array().ok_or("cargo metadata has no packages")?;
     for package in packages {
-        let manifest = package["manifest_path"].as_str().ok_or("cargo package has no manifest_path")?;
+        let pkg_manifest = package["manifest_path"].as_str().ok_or("cargo package has no manifest_path")?;
         let edition = package["edition"].as_str().ok_or("cargo package has no edition")?;
         let join_comments = join_comments_setting(&package["metadata"])?.unwrap_or(workspace_join_comments);
-        let manifest = Path::new(manifest).canonicalize().map_err(|e| e.to_string())?;
-        configs.insert(manifest, Config { edition: edition.into(), join_comments });
+        let pkg_paths = paths_setting(&package["metadata"])?;
+        let pkg_manifest = Path::new(pkg_manifest).canonicalize().map_err(|e| e.to_string())?;
+        let paths = if workspace_root.as_deref() == pkg_manifest.parent() { pkg_paths.or_else(|| workspace_paths.clone()) } else { pkg_paths };
+        configs.insert(pkg_manifest, Config { edition: edition.into(), join_comments, paths, scoped_workspace });
     }
     // A virtual workspace manifest owns no package: this is a standalone file.
-    Ok(configs.entry(manifest).or_insert(Config { join_comments: workspace_join_comments, ..Config::default() }).clone())
+    Ok(configs.entry(manifest).or_insert(Config { join_comments: workspace_join_comments, paths: workspace_paths, scoped_workspace, ..Config::default() })
+        .clone())
 }
 
 /// `--width` beats the nearest rustfmt.toml's max_width, which beats the default.
@@ -814,19 +825,19 @@ pub fn guarded_config(src: &str) -> String {
     out
 }
 
-/// The `rustfmt.toml` that rustfmt reads for `file`'s package, searching up to the repository root, or a new one in the package directory.
-fn config_path(file: &Path) -> PathBuf {
+/// The `rustfmt.toml` that rustfmt reads for `file`'s package, searching up to the repository root, or a new one in the package directory. When the workspace restricts default targets through `fastfmt.paths`, guards stay in `package` rather than updating the root config.
+fn config_path(file: &Path, scoped_workspace: bool) -> PathBuf {
     let dir = file.parent().unwrap();
     let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
     let package = package_dir(&dir).unwrap_or(&dir);
+    if scoped_workspace { return package.join("rustfmt.toml"); }
     let repo = package.ancestors().find(|p| p.join(".git").exists()).unwrap_or(package);
     let mut configs = package.ancestors().take_while(|p| p.starts_with(repo)).map(|p| p.join("rustfmt.toml"));
     configs.find(|p| p.is_file()).unwrap_or_else(|| package.join("rustfmt.toml"))
 }
 
 /// Ensure ordinary rustfmt is disabled for each target project. Returns paths which needed an update; in check mode they are reported but left untouched.
-fn guard_rustfmt(paths: &[PathBuf], check: bool) -> Result<Vec<PathBuf>, String> {
-    let mut configs: Vec<_> = paths.iter().map(|p| config_path(p)).collect();
+fn guard_rustfmt(mut configs: Vec<PathBuf>, check: bool) -> Result<Vec<PathBuf>, String> {
     configs.sort();
     configs.dedup();
     let mut dirty = vec![];
@@ -893,24 +904,29 @@ pub fn run() -> Result<i32, String> {
     }
     if mode == "candidates" && (check || width_flag.is_some()) { return Err("usage: cargo fastfmt candidates [--json] [PATH ...]".into()); }
     if json && mode != "candidates" { return Err("--json is only supported by candidates".into()); }
-    if paths.is_empty() { paths.push(".".into()) }
+    let mut configs = HashMap::new();
+    if paths.is_empty() {
+        let configured =
+            if mode != "candidates" && Path::new("Cargo.toml").is_file() { config_for(Path::new("Cargo.toml"), &mut configs)?.paths } else { None };
+        paths = configured.unwrap_or_else(|| vec![".".into()]);
+    }
     let mut files = vec![];
     for path in &paths { rs_files(path, &mut files)?; }
     files.sort();
     files.dedup();
     if mode == "candidates" { print_candidates(&files, json)?; return Ok(0); }
     let mut changes = vec![];
-    let mut configs = HashMap::new();
+    let mut guard_configs = vec![];
     for f in &files {
         let src = fs::read_to_string(f).map_err(|e| format!("{}: {e}", f.display()))?;
-        let new = match &imports {
-            Some(imports) => shorten_paths(&src, imports), None => Ok(src.clone())
-        }.and_then(|src| config_for(f, &mut configs).and_then(|c| fastfmt(&src, &c.edition, width_for(f, width_flag), c.join_comments)))
-        .map_err(|e| format!("{}:{e}", f.display()))?;
+        let shortened = match &imports { Some(imports) => shorten_paths(&src, imports), None => Ok(src.clone()) }.map_err(|e| format!("{}:{e}", f.display()))?;
+        let c = config_for(f, &mut configs).map_err(|e| format!("{}:{e}", f.display()))?;
+        let new = fastfmt(&shortened, &c.edition, width_for(f, width_flag), c.join_comments).map_err(|e| format!("{}:{e}", f.display()))?;
+        guard_configs.push(config_path(f, c.scoped_workspace));
         if new != src { changes.push((f, new)); }
     }
     // Plan every source edit before writing anything: a collision or parse error must not leave a partial refactor.
-    let dirty_configs = guard_rustfmt(&files, check)?;
+    let dirty_configs = guard_rustfmt(guard_configs, check)?;
     if check && (!changes.is_empty() || !dirty_configs.is_empty()) {
         for f in dirty_configs { println!("would update {}", f.display()) }
         for (f, _) in changes { println!("would reformat {}", f.display()) }
